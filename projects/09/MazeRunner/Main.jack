@@ -1,0 +1,254 @@
+/**
+ * MazeRunner: an original grid-based arcade game for the Nand2Tetris Hack screen.
+ * Controls: arrow keys move; collect every crystal, then reach the exit.
+ * A pursuing sentry moves every third successful step. Three collisions end the run.
+ * Compatible with the standard Jack OS supplied with nand2tetris.
+ */
+class Main {
+    static Array board;
+    static int playerX, playerY, enemyX, enemyY;
+    static int crystals, moves, lives, enemyClock;
+    static boolean finished, won;
+    static int tile, left, top;
+
+    function void main() {
+        let tile = 16;
+        let left = 48;
+        let top = 24;
+        let board = Array.new(240);
+        let crystals = 0;
+        let moves = 0;
+        let lives = 3;
+        let enemyClock = 0;
+        let finished = false;
+        let won = false;
+        do Main.buildBoard();
+        do Main.drawBoard();
+        do Main.drawHud();
+        while (~finished) {
+            do Main.readMove();
+            if (crystals = 0) {
+                if ((playerX = 18) & (playerY = 1)) {
+                    let finished = true;
+                    let won = true;
+                }
+            }
+            if (lives = 0) {
+                let finished = true;
+            }
+        }
+        do Main.showEnd();
+        return;
+    }
+
+    function void buildBoard() {
+        var int x, y, index;
+        let y = 0;
+        while (y < 12) {
+            let x = 0;
+            while (x < 20) {
+                let index = (y * 20) + x;
+                let board[index] = 0;
+                if ((x = 0) | (x = 19) | (y = 0) | (y = 11)) {
+                    let board[index] = 1;
+                }
+                let x = x + 1;
+            }
+            let y = y + 1;
+        }
+        // Maze walls. Each corridor has a deliberate gap.
+        let x = 2;
+        while (x < 17) {
+            if (~(x = 5)) { let board[(3 * 20) + x] = 1; }
+            if (~(x = 13)) { let board[(7 * 20) + x] = 1; }
+            let x = x + 1;
+        }
+        let y = 2;
+        while (y < 10) {
+            if (~(y = 5)) { let board[(y * 20) + 7] = 1; }
+            if (~(y = 8)) { let board[(y * 20) + 14] = 1; }
+            let y = y + 1;
+        }
+        // Crystal locations (tile value 2).
+        do Main.placeCrystal(3, 2);
+        do Main.placeCrystal(9, 2);
+        do Main.placeCrystal(16, 2);
+        do Main.placeCrystal(5, 5);
+        do Main.placeCrystal(11, 5);
+        do Main.placeCrystal(17, 6);
+        do Main.placeCrystal(3, 9);
+        do Main.placeCrystal(10, 9);
+        do Main.placeCrystal(17, 9);
+        let playerX = 1;
+        let playerY = 1;
+        let enemyX = 18;
+        let enemyY = 10;
+        return;
+    }
+
+    function void placeCrystal(int x, int y) {
+        let board[(y * 20) + x] = 2;
+        let crystals = crystals + 1;
+        return;
+    }
+
+    function void drawBoard() {
+        var int x, y;
+        do Screen.clearScreen();
+        let y = 0;
+        while (y < 12) {
+            let x = 0;
+            while (x < 20) {
+                do Main.drawTile(x, y);
+                let x = x + 1;
+            }
+            let y = y + 1;
+        }
+        do Main.drawExit();
+        do Main.drawActors();
+        return;
+    }
+
+    function void drawTile(int x, int y) {
+        var int kind, x1, y1;
+        let kind = board[(y * 20) + x];
+        let x1 = left + (x * tile);
+        let y1 = top + (y * tile);
+        if (kind = 1) {
+            do Screen.setColor(true);
+            do Screen.drawRectangle(x1, y1, x1 + 15, y1 + 15);
+        }
+        if (kind = 2) {
+            do Screen.setColor(true);
+            do Screen.drawRectangle(x1 + 5, y1 + 5, x1 + 10, y1 + 10);
+        }
+        return;
+    }
+
+    function void drawExit() {
+        var int x1, y1;
+        let x1 = left + (18 * 16);
+        let y1 = top + (1 * 16);
+        do Screen.setColor(false);
+        do Screen.drawRectangle(x1, y1, x1 + 15, y1 + 15);
+        do Screen.setColor(true);
+        do Screen.drawRectangle(x1 + 4, y1 + 4, x1 + 11, y1 + 11);
+        return;
+    }
+
+    function void drawActors() {
+        var int x1, y1;
+        let x1 = left + (playerX * tile);
+        let y1 = top + (playerY * tile);
+        do Screen.setColor(true);
+        do Screen.drawRectangle(x1 + 3, y1 + 3, x1 + 12, y1 + 12);
+        let x1 = left + (enemyX * tile);
+        let y1 = top + (enemyY * tile);
+        do Screen.setColor(true);
+        do Screen.drawRectangle(x1 + 2, y1 + 2, x1 + 13, y1 + 13);
+        do Screen.setColor(false);
+        do Screen.drawRectangle(x1 + 5, y1 + 5, x1 + 10, y1 + 10);
+        return;
+    }
+
+    function void drawHud() {
+        do Output.moveCursor(1, 2);
+        do Output.printString("MAZE RUNNER | CRYSTALS: ");
+        do Output.printInt(crystals);
+        do Output.printString(" | LIVES: ");
+        do Output.printInt(lives);
+        do Output.moveCursor(2, 2);
+        do Output.printString("Collect every crystal, then reach the exit. Avoid the sentry.");
+        return;
+    }
+
+    function void readMove() {
+        var int key, nextX, nextY;
+        let key = Keyboard.keyPressed();
+        if (key = 131) { let nextY = playerY - 1; let nextX = playerX; }
+        if (key = 133) { let nextY = playerY + 1; let nextX = playerX; }
+        if (key = 130) { let nextX = playerX - 1; let nextY = playerY; }
+        if (key = 132) { let nextX = playerX + 1; let nextY = playerY; }
+        if ((key = 131) | (key = 133) | (key = 130) | (key = 132)) {
+            if (board[(nextY * 20) + nextX] = 0) {
+                let playerX = nextX;
+                let playerY = nextY;
+                let moves = moves + 1;
+                let enemyClock = enemyClock + 1;
+                if (enemyClock = 3) {
+                    let enemyClock = 0;
+                    do Main.moveEnemy();
+                }
+                do Main.checkCollision();
+                do Main.drawBoard();
+                do Main.drawHud();
+                do Sys.wait(90);
+            }
+            if (board[(nextY * 20) + nextX] = 2) {
+                let board[(nextY * 20) + nextX] = 0;
+                let playerX = nextX;
+                let playerY = nextY;
+                let crystals = crystals - 1;
+                let moves = moves + 1;
+                let enemyClock = enemyClock + 1;
+                if (enemyClock = 3) { let enemyClock = 0; do Main.moveEnemy(); }
+                do Main.checkCollision();
+                do Main.drawBoard();
+                do Main.drawHud();
+                do Sys.wait(90);
+            }
+        }
+        return;
+    }
+
+    function void moveEnemy() {
+        var int dx, dy, target;
+        // Greedy pursuit with wall checks; horizontal priority breaks ties.
+        let dx = 0;
+        let dy = 0;
+        if (playerX > enemyX) { let dx = 1; }
+        if (playerX < enemyX) { let dx = -1; }
+        let target = board[(enemyY * 20) + enemyX + dx];
+        if ((dx = 0) | (target = 0) | (target = 2)) {
+            let enemyX = enemyX + dx;
+        } else {
+            let dx = 0;
+        }
+        if (playerY > enemyY) { let dy = 1; }
+        if (playerY < enemyY) { let dy = -1; }
+        let target = board[((enemyY + dy) * 20) + enemyX];
+        if ((dy = 0) | (target = 0) | (target = 2)) {
+            let enemyY = enemyY + dy;
+        }
+        do Main.checkCollision();
+        return;
+    }
+
+    function void checkCollision() {
+        if ((playerX = enemyX) & (playerY = enemyY)) {
+            let lives = lives - 1;
+            let playerX = 1;
+            let playerY = 1;
+            let enemyX = 18;
+            let enemyY = 10;
+            do Sys.wait(300);
+        }
+        return;
+    }
+
+    function void showEnd() {
+        do Screen.clearScreen();
+        do Output.moveCursor(10, 22);
+        if (won) {
+            do Output.printString("YOU ESCAPED THE MAZE!");
+        } else {
+            do Output.printString("GAME OVER - THE SENTRY CAUGHT YOU");
+        }
+        do Output.moveCursor(12, 22);
+        do Output.printString("MOVES: ");
+        do Output.printInt(moves);
+        do Output.printString("   PRESS ANY KEY TO EXIT");
+        while (Keyboard.keyPressed() = 0) { }
+        return;
+    }
+}
