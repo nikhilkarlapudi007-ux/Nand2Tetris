@@ -1,0 +1,1 @@
+CHIP PC { IN in[16],load,inc,reset; OUT out[16]; PARTS: Inc16(in=state,out=incremented); Mux16(a=state,b=incremented,sel=inc,out=incOrState); Mux16(a=incOrState,b=in,sel=load,out=loadOrInc); Mux16(a=loadOrInc,b=false,sel=reset,out=next); Register(in=next,load=true,out=state); Or16(a=state,b=false,out=out); }
