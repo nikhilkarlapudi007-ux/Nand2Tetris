@@ -1,0 +1,19 @@
+// Multiplies R0 by R1 and stores the product in R2. Inputs are non-negative.
+@R2
+M=0
+@R0
+D=M
+@END
+D;JEQ
+(LOOP)
+@R1
+D=M
+@R2
+M=D+M
+@R0
+MD=M-1
+@LOOP
+D;JGT
+(END)
+@END
+0;JMP
