@@ -1,0 +1,6 @@
+// Small VM smoke-test fixture.
+push constant 7
+push constant 8
+add
+push constant 15
+eq
