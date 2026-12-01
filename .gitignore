@@ -1,0 +1,11 @@
+# Build products
+/bin/
+/build/
+*.hack
+*.asm.tmp
+*.vm
+*.xml
+# OS/editor files
+.DS_Store
+.vscode/
+.idea/
