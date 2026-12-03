@@ -1,184 +1,287 @@
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
-#include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
-using namespace std;
 namespace fs = std::filesystem;
 
-class VMTranslator {
-    ofstream out;
-    string fileName, functionName;
-    int labelCounter = 0;
-
-    static vector<string> split(const string &line) {
-        istringstream stream(line);
-        vector<string> words;
-        string word;
-        while (stream >> word) words.push_back(word);
-        return words;
+static std::string trim(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) {
+        start++;
     }
-    string unique(const string &prefix) { return prefix + "_" + to_string(labelCounter++); }
-    string scoped(const string &label) {
-        return functionName.empty() ? fileName + "$" + label : functionName + "$" + label;
+    size_t end = s.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) {
+        end--;
     }
-    void pushD() { out << "@SP\nA=M\nM=D\n@SP\nM=M+1\n"; }
-    void popToD() { out << "@SP\nAM=M-1\nD=M\n"; }
-    void pushConstant(int value) { out << "@" << value << "\nD=A\n"; pushD(); }
+    return s.substr(start, end - start);
+}
 
-    void arithmetic(const string &op) {
-        if (op == "neg" || op == "not") {
-            out << "@SP\nA=M-1\nM=" << (op == "neg" ? "-M" : "!M") << "\n";
-            return;
-        }
-        if (op == "add" || op == "sub" || op == "and" || op == "or") {
-            popToD();
-            out << "@SP\nA=M-1\nM=" << (op == "add" ? "D+M" : op == "sub" ? "M-D" : op == "and" ? "D&M" : "D|M") << "\n";
-            return;
-        }
-        if (op == "eq" || op == "gt" || op == "lt") {
-            string yes = unique("CMP_TRUE"), end = unique("CMP_END");
-            popToD();
-            out << "@SP\nA=M-1\nD=M-D\n@" << yes << "\nD;J" << (op == "eq" ? "EQ" : op == "gt" ? "GT" : "LT")
-                << "\n@SP\nA=M-1\nM=0\n@" << end << "\n0;JMP\n(" << yes << ")\n@SP\nA=M-1\nM=-1\n(" << end << ")\n";
-            return;
-        }
-        throw runtime_error("Unknown arithmetic command: " + op);
-    }
-
-    string segmentBase(const string &segment) {
-        if (segment == "local") return "LCL";
-        if (segment == "argument") return "ARG";
-        if (segment == "this") return "THIS";
-        if (segment == "that") return "THAT";
-        throw runtime_error("Not a base-pointer segment: " + segment);
-    }
-
-    void push(const string &segment, int index) {
-        if (segment == "constant") { pushConstant(index); return; }
-        if (segment == "static") out << "@" << fileName << "." << index << "\nD=M\n";
-        else if (segment == "pointer") out << "@" << (index == 0 ? "THIS" : "THAT") << "\nD=M\n";
-        else if (segment == "temp") out << "@" << (5 + index) << "\nD=M\n";
-        else {
-            out << "@" << segmentBase(segment) << "\nD=M\n@" << index << "\nA=D+A\nD=M\n";
-        }
-        pushD();
-    }
-
-    void pop(const string &segment, int index) {
-        if (segment == "constant") throw runtime_error("Cannot pop to constant");
-        if (segment == "static") { popToD(); out << "@" << fileName << "." << index << "\nM=D\n"; return; }
-        if (segment == "pointer") { popToD(); out << "@" << (index == 0 ? "THIS" : "THAT") << "\nM=D\n"; return; }
-        if (segment == "temp") { popToD(); out << "@" << (5 + index) << "\nM=D\n"; return; }
-        out << "@" << segmentBase(segment) << "\nD=M\n@" << index << "\nD=D+A\n@R13\nM=D\n";
-        popToD();
-        out << "@R13\nA=M\nM=D\n";
-    }
-
-    void writeCall(const string &name, int args) {
-        string ret = unique("RET");
-        out << "@" << ret << "\nD=A\n"; pushD();
-        for (const string segment : {"LCL", "ARG", "THIS", "THAT"}) {
-            out << "@" << segment << "\nD=M\n"; pushD();
-        }
-        out << "@SP\nD=M\n@" << (args + 5) << "\nD=D-A\n@ARG\nM=D\n"
-            << "@SP\nD=M\n@LCL\nM=D\n@" << name << "\n0;JMP\n(" << ret << ")\n";
-    }
-
-    void writeReturn() {
-        out << "@LCL\nD=M\n@R13\nM=D\n@5\nA=D-A\nD=M\n@R14\nM=D\n";
-        popToD();
-        out << "@ARG\nA=M\nM=D\n@ARG\nD=M+1\n@SP\nM=D\n";
-        for (const string segment : {"THAT", "THIS", "ARG", "LCL"}) {
-            out << "@R13\nAM=M-1\nD=M\n@" << segment << "\nM=D\n";
-        }
-        out << "@R14\nA=M\n0;JMP\n";
-    }
-
+class Parser {
 public:
-    explicit VMTranslator(const string &outputPath) : out(outputPath) {
-        if (!out) throw runtime_error("Cannot open output file: " + outputPath);
-    }
-    void setFile(const string &name) { fileName = name; functionName.clear(); }
-    void bootstrap() {
-        out << "@256\nD=A\n@SP\nM=D\n";
-        writeCall("Sys.init", 0);
-    }
-    void translateLine(const vector<string> &w) {
-        if (w.empty()) return;
-        const string &cmd = w[0];
-        if (cmd == "push" || cmd == "pop") {
-            if (w.size() != 3) throw runtime_error("Malformed memory command");
-            int index = stoi(w[2]);
-            if (index < 0 || ((w[1] == "pointer" && index > 1) || (w[1] == "temp" && index > 7))) throw runtime_error("Segment index out of range");
-            if (cmd == "push") push(w[1], index); else pop(w[1], index);
-        } else if (cmd == "add" || cmd == "sub" || cmd == "neg" || cmd == "eq" || cmd == "gt" || cmd == "lt" || cmd == "and" || cmd == "or" || cmd == "not") {
-            arithmetic(cmd);
-        } else if (cmd == "label" && w.size() == 2) {
-            out << "(" << scoped(w[1]) << ")\n";
-        } else if (cmd == "goto" && w.size() == 2) {
-            out << "@" << scoped(w[1]) << "\n0;JMP\n";
-        } else if (cmd == "if-goto" && w.size() == 2) {
-            popToD(); out << "@" << scoped(w[1]) << "\nD;JNE\n";
-        } else if (cmd == "function" && w.size() == 3) {
-            functionName = w[1];
-            out << "(" << functionName << ")\n";
-            int locals = stoi(w[2]);
-            if (locals < 0) throw runtime_error("Negative local count");
-            for (int i = 0; i < locals; ++i) pushConstant(0);
-        } else if (cmd == "call" && w.size() == 3) {
-            writeCall(w[1], stoi(w[2]));
-        } else if (cmd == "return" && w.size() == 1) {
-            writeReturn();
-        } else {
-            throw runtime_error("Malformed or unsupported command: " + w[0]);
+    std::vector<std::vector<std::string>> lines;
+
+    explicit Parser(const std::string& filename) {
+        std::ifstream f(filename);
+        std::string line;
+        while (std::getline(f, line)) {
+            size_t comment_pos = line.find("//");
+            if (comment_pos != std::string::npos) {
+                line = line.substr(0, comment_pos);
+            }
+            std::string clean_cmd = trim(line);
+            if (!clean_cmd.empty()) {
+                std::istringstream iss(clean_cmd);
+                std::vector<std::string> parts;
+                std::string tok;
+                while (iss >> tok) {
+                    parts.push_back(tok);
+                }
+                lines.push_back(parts);
+            }
         }
     }
-    void translateFile(const fs::path &path) {
-        setFile(path.stem().string());
-        ifstream input(path);
-        if (!input) throw runtime_error("Cannot open VM file: " + path.string());
-        string line;
-        int lineNumber = 0;
-        while (getline(input, line)) {
-            ++lineNumber;
-            size_t comment = line.find("//");
-            if (comment != string::npos) line.erase(comment);
-            auto words = split(line);
-            if (words.empty()) continue;
-            try { translateLine(words); }
-            catch (const exception &e) { throw runtime_error(path.string() + ":" + to_string(lineNumber) + ": " + e.what()); }
+
+    std::string command_type(const std::vector<std::string>& command) const {
+        const std::string& cmd = command[0];
+        if (cmd == "add" || cmd == "sub" || cmd == "neg" || cmd == "and" ||
+            cmd == "or" || cmd == "lt" || cmd == "gt" || cmd == "eq" || cmd == "not") {
+            return "C_ARITHMETIC";
+        } else if (cmd == "push") {
+            return "C_PUSH";
+        } else if (cmd == "pop") {
+            return "C_POP";
+        } else if (cmd == "label" || cmd == "goto" || cmd == "if-goto") {
+            return "C_BRANCH";
+        } else if (cmd == "function" || cmd == "call" || cmd == "return") {
+            return "C_FUNCTION";
+        } else {
+            return "UNKNOWN";
         }
     }
 };
 
-int main(int argc, char **argv) {
-    if (argc < 3 || argc > 4) {
-        cerr << "Usage: vmtranslator <input.vm|directory> <output.asm> [--bootstrap]\n";
-        return 1;
+class CodeWriter {
+public:
+    std::ofstream file;
+    std::string filename;
+    int label_counter = 0;
+    int call_counter = 0;
+    std::string current_function = "";
+
+    explicit CodeWriter(const std::string& output) : file(output) {
+        filename = fs::path(output).stem().string();
     }
-    try {
-        VMTranslator translator(argv[2]);
-        bool bootstrap = argc == 4 && string(argv[3]) == "--bootstrap";
-        if (bootstrap) translator.bootstrap();
-        fs::path input(argv[1]);
-        if (fs::is_directory(input)) {
-            vector<fs::path> files;
-            for (const auto &entry : fs::directory_iterator(input))
-                if (entry.is_regular_file() && entry.path().extension() == ".vm") files.push_back(entry.path());
-            sort(files.begin(), files.end());
-            for (const auto &file : files) translator.translateFile(file);
-        } else {
-            translator.translateFile(input);
+
+    void write_bootstrap() {
+        file << "@256\nD=A\n@SP\nM=D\n";
+        call_function("Sys.init", 0);
+    }
+
+    void write_arithmetic(const std::vector<std::string>& command) {
+        const std::string& cmd = command[0];
+        std::string asm_code;
+
+        if (cmd == "add" || cmd == "sub" || cmd == "and" || cmd == "or") {
+            asm_code += "@SP\nAM=M-1\nD=M\n@SP\nAM=M-1\n";
+            if (cmd == "add") asm_code += "M=D+M\n";
+            else if (cmd == "sub") asm_code += "M=M-D\n";
+            else if (cmd == "and") asm_code += "M=D&M\n";
+            else if (cmd == "or") asm_code += "M=D|M\n";
+            asm_code += "@SP\nM=M+1\n";
+        } else if (cmd == "neg" || cmd == "not") {
+            asm_code += "@SP\nA=M-1\n";
+            if (cmd == "not") asm_code += "M=!M\n";
+            else if (cmd == "neg") asm_code += "M=-M\n";
+        } else if (cmd == "eq" || cmd == "lt" || cmd == "gt") {
+            std::string label_true = "TRUE_" + std::to_string(label_counter);
+            std::string label_end = "END_" + std::to_string(label_counter);
+            label_counter += 1;
+
+            asm_code += "@SP\nAM=M-1\nD=M\n@SP\nAM=M-1\nD=M-D\n";
+            if (cmd == "eq") asm_code += "@" + label_true + "\nD;JEQ\n";
+            else if (cmd == "lt") asm_code += "@" + label_true + "\nD;JLT\n";
+            else if (cmd == "gt") asm_code += "@" + label_true + "\nD;JGT\n";
+
+            asm_code += "@SP\nA=M\nM=0\n@" + label_end + "\n0;JMP\n";
+            asm_code += "(" + label_true + ")\n@SP\nA=M\nM=-1\n";
+            asm_code += "(" + label_end + ")\n@SP\nM=M+1\n";
         }
-        cout << "VM translation completed.\n";
-    } catch (const exception &e) {
-        cerr << "VM translation error: " << e.what() << "\n";
-        return 1;
+
+        file << asm_code;
     }
+
+    void write_push_pop(const std::vector<std::string>& command) {
+        const std::string& cmd = command[0];
+        const std::string& segment = command[1];
+        int index = std::stoi(command[2]);
+        std::string asm_code;
+
+        static const std::unordered_map<std::string, std::string> segment_map = {
+            {"local", "LCL"}, {"argument", "ARG"}, {"this", "THIS"}, {"that", "THAT"}
+        };
+
+        if (cmd == "push") {
+            if (segment_map.count(segment)) {
+                asm_code += "@" + segment_map.at(segment) + "\nD=M\n@" + std::to_string(index) +
+                            "\nA=D+A\nD=M\n@SP\nA=M\nM=D\n@SP\nM=M+1\n";
+            } else if (segment == "pointer") {
+                std::string base = (index == 0) ? "THIS" : "THAT";
+                asm_code += "@" + base + "\nD=M\n@SP\nA=M\nM=D\n@SP\nM=M+1\n";
+            } else if (segment == "constant") {
+                asm_code += "@" + std::to_string(index) + "\nD=A\n@SP\nA=M\nM=D\n@SP\nM=M+1\n";
+            } else if (segment == "temp") {
+                asm_code += "@" + std::to_string(5 + index) + "\nD=M\n@SP\nA=M\nM=D\n@SP\nM=M+1\n";
+            } else if (segment == "static") {
+                asm_code += "@" + filename + "." + std::to_string(index) +
+                            "\nD=M\n@SP\nA=M\nM=D\n@SP\nM=M+1\n";
+            }
+        } else if (cmd == "pop") {
+            if (segment_map.count(segment)) {
+                asm_code += "@" + segment_map.at(segment) + "\nD=M\n@" + std::to_string(index) +
+                            "\nD=D+A\n@R13\nM=D\n";
+                asm_code += "@SP\nAM=M-1\nD=M\n@R13\nA=M\nM=D\n";
+            } else if (segment == "pointer") {
+                std::string base = (index == 0) ? "THIS" : "THAT";
+                asm_code += "@SP\nAM=M-1\nD=M\n@" + base + "\nM=D\n";
+            } else if (segment == "temp") {
+                asm_code += "@SP\nAM=M-1\nD=M\n@" + std::to_string(5 + index) + "\nM=D\n";
+            } else if (segment == "static") {
+                asm_code += "@SP\nAM=M-1\nD=M\n@" + filename + "." + std::to_string(index) + "\nM=D\n";
+            }
+        }
+
+        file << asm_code;
+    }
+
+    void write_branch(const std::vector<std::string>& command) {
+        const std::string& cmd = command[0];
+        std::string target = command[1];
+        if (!current_function.empty()) {
+            target = current_function + "$" + target;
+        }
+
+        std::string asm_code;
+        if (cmd == "label") {
+            asm_code += "(" + target + ")\n";
+        } else if (cmd == "goto") {
+            asm_code += "@" + target + "\n0;JMP\n";
+        } else if (cmd == "if-goto") {
+            asm_code += "@SP\nAM=M-1\nD=M\n@" + target + "\nD;JNE\n";
+        }
+        file << asm_code;
+    }
+
+    void call_function(const std::string& func, int nArgs) {
+        std::string asm_code;
+        std::string ret_label = (!current_function.empty() ? current_function : func) +
+                                "." + std::to_string(call_counter);
+        call_counter += 1;
+
+        // push return addr
+        asm_code += "@" + ret_label + "\nD=A\n@SP\nA=M\nM=D\n@SP\nM=M+1\n";
+        // push the frame
+        for (const std::string& segment : {"LCL", "ARG", "THIS", "THAT"}) {
+            asm_code += "@" + segment + "\nD=M\n@SP\nA=M\nM=D\n@SP\nM=M+1\n";
+        }
+        // reposition ARG and LCL
+        asm_code += "@SP\nD=M\n@" + std::to_string(5 + nArgs) + "\nD=D-A\n@ARG\nM=D\n";
+        asm_code += "@SP\nD=M\n@LCL\nM=D\n";
+        // goto the function & place return label
+        asm_code += "@" + func + "\n0;JMP\n";
+        asm_code += "(" + ret_label + ")\n";
+        file << asm_code;
+    }
+
+    void write_functions(const std::vector<std::string>& command) {
+        const std::string& cmd = command[0];
+        if (cmd == "call") {
+            call_function(command[1], std::stoi(command[2]));
+        } else if (cmd == "function") {
+            std::string funcname = command[1];
+            int nvar = std::stoi(command[2]);
+            std::string asm_code = "(" + funcname + ")\n";
+            current_function = funcname;
+            for (int i = 0; i < nvar; ++i) {
+                asm_code += "@SP\nA=M\nM=0\n@SP\nM=M+1\n";
+            }
+            file << asm_code;
+        } else if (cmd == "return") {
+            std::string asm_code;
+            asm_code += "@LCL\nD=M\n@R13\nM=D\n";
+            asm_code += "@5\nA=D-A\nD=M\n@R14\nM=D\n";
+            asm_code += "@SP\nAM=M-1\nD=M\n@ARG\nA=M\nM=D\n";
+            asm_code += "@ARG\nD=M+1\n@SP\nM=D\n";
+            for (const std::string& seg : {"THAT", "THIS", "ARG", "LCL"}) {
+                asm_code += "@R13\nAM=M-1\nD=M\n@" + seg + "\nM=D\n";
+            }
+            asm_code += "@R14\nA=M\n0;JMP\n";
+            file << asm_code;
+        }
+    }
+
+    void close() {
+        file.close();
+    }
+};
+
+int main(int argc, char* argv[]) {
+    if (argc < 2) {
+        return 0;
+    }
+
+    std::string input_path = argv[1];
+    while (input_path.size() > 1 && input_path.back() == '/') {
+        input_path.pop_back();
+    }
+
+    bool is_directory = fs::is_directory(input_path);
+    bool bootstrap = is_directory;
+    std::vector<std::string> vm_files;
+    std::string output;
+
+    if (is_directory) {
+        for (const auto& entry : fs::directory_iterator(input_path)) {
+            if (entry.path().extension() == ".vm") {
+                vm_files.push_back(entry.path().string());
+            }
+        }
+        std::sort(vm_files.begin(), vm_files.end());
+        output = (fs::path(input_path) / (fs::path(input_path).filename().string() + ".asm")).string();
+    } else {
+        vm_files.push_back(input_path);
+        output = input_path.substr(0, input_path.size() - 3) + ".asm";
+    }
+
+    CodeWriter writer(output);
+    if (bootstrap) {
+        writer.write_bootstrap();
+    }
+
+    for (const auto& vm_file : vm_files) {
+        Parser parser(vm_file);
+        writer.filename = fs::path(vm_file).stem().string();
+        writer.current_function = "";
+
+        for (const auto& line : parser.lines) {
+            std::string ctype = parser.command_type(line);
+            if (ctype == "C_ARITHMETIC") {
+                writer.write_arithmetic(line);
+            } else if (ctype == "C_PUSH" || ctype == "C_POP") {
+                writer.write_push_pop(line);
+            } else if (ctype == "C_BRANCH") {
+                writer.write_branch(line);
+            } else if (ctype == "C_FUNCTION") {
+                writer.write_functions(line);
+            }
+        }
+    }
+
+    writer.close();
     return 0;
 }
